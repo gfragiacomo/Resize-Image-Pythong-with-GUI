@@ -1,0 +1,4 @@
+Pillow>=10.0.0
+colour-science>=0.4.4
+PyQt5>=5.15.9
+pyexiv2>=2.15.0

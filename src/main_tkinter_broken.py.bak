@@ -1,0 +1,236 @@
+import threading
+import queue
+import os
+import traceback
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from resizer.processing import ResizeOptions, resize_image
+from resizer.walker import pair_paths
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("JPEG Batch Resizer")
+        self.geometry("800x700")
+        print("=== GUI INITIALIZING ===")
+        print(f"Tk version: {tk.TkVersion}")
+        self._build_ui()
+        print(f"Widgets created: {len(self.winfo_children())}")
+        self.task_thread = None
+        self.stop_flag = threading.Event()
+        self.msg_queue = queue.Queue()
+        self.after(120, self._poll_queue)
+        self.after(500, self._debug_widgets)
+
+    def _build_ui(self):
+        # Force white background
+        self.configure(bg="white")
+        outer = tk.Frame(self, bg="white", relief="flat")
+        outer.pack(fill="both", expand=True, padx=12, pady=12)
+
+        # --- Help / instructions block as Text widget (workaround for macOS Tk 8.5 Label bug) ---
+        help_text = """Instructions:
+1. Input Folder: Root folder scanned recursively for images (jpg/jpeg/png).
+2. Output Folder: Resized files written here; original subfolder structure is preserved.
+3. Long Side (px): The longer dimension of each image will be resized to this value; aspect ratio preserved.
+4. JPEG Quality: 70-95 is typical. Higher = larger file, slightly better quality (diminishing returns above ~92).
+5. Color Profile: original = keep; srgb = convert to standard sRGB; adobe-rgb = needs Adobe ICC path.
+6. Keep EXIF Metadata: Retain basic metadata (when possible).
+7. Skip existing: Do not overwrite already resized files.
+8. Start begins background processing; Stop requests a graceful halt."""
+        
+        info = tk.Text(outer, height=9, width=95, wrap="word", bg="#ffffcc", fg="black", 
+                      relief="solid", borderwidth=1, font=("Helvetica", 10))
+        info.insert("1.0", help_text)
+        info.config(state="disabled")
+        info.pack(fill="x", pady=(0,10))
+
+        def labeled_row(text):
+            f = tk.Frame(outer, bg="white", height=30)
+            f.pack(fill="x", pady=4)
+            f.pack_propagate(False)  # Force height
+            # Use Text widget instead of Label for visibility
+            lbl = tk.Text(f, height=1, width=18, bg="white", fg="black", 
+                         relief="flat", font=("Helvetica", 11, "bold"))
+            lbl.insert("1.0", text)
+            lbl.config(state="disabled")
+            lbl.pack(side="left", padx=(0,6))
+            return f
+
+        # Input folder
+        r_in = labeled_row("Input Folder:")
+        self.input_var = tk.StringVar()
+        tk.Entry(r_in, textvariable=self.input_var, width=55).pack(side="left", padx=6)
+        tk.Button(r_in, text="Browse", command=self._choose_input).pack(side="left")
+        # Output folder
+        r_out = labeled_row("Output Folder:")
+        self.output_var = tk.StringVar()
+        tk.Entry(r_out, textvariable=self.output_var, width=55).pack(side="left", padx=6)
+        tk.Button(r_out, text="Browse", command=self._choose_output).pack(side="left")
+        # Long side
+        r_long = labeled_row("Long Side (px):")
+        self.long_side_var = tk.IntVar(value=2048)
+        tk.Entry(r_long, textvariable=self.long_side_var, width=10).pack(side="left", padx=6)
+        # Preset dropdown for convenience
+        presets = ["800", "1024", "1600", "2048", "3000", "4096"]
+        self._preset_cb = ttk.Combobox(r_long, values=presets, width=8, state="readonly")
+        self._preset_cb.pack(side="left")
+        self._preset_cb.bind("<<ComboboxSelected>>", lambda e: self._apply_preset())
+        # Quality
+        r_q = labeled_row("JPEG Quality:")
+        self.quality_var = tk.IntVar(value=90)
+        tk.Entry(r_q, textvariable=self.quality_var, width=10).pack(side="left", padx=6)
+        # Color profile
+        r_prof = labeled_row("Color Profile:")
+        self.profile_var = tk.StringVar(value="original")
+        self._profile_cb = ttk.Combobox(r_prof, textvariable=self.profile_var, values=["original", "srgb", "adobe-rgb"], width=14, state="readonly")
+        self._profile_cb.pack(side="left", padx=6)
+        self.profile_var.trace_add("write", lambda *args: self._on_profile_change())
+        # Checkboxes
+        cbs = tk.Frame(outer, bg="white")
+        cbs.pack(fill="x", pady=4)
+        self.keep_meta_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(cbs, text="Keep EXIF Metadata", variable=self.keep_meta_var, bg="white").pack(side="left", padx=4)
+        self.skip_existing_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(cbs, text="Skip existing", variable=self.skip_existing_var, bg="white").pack(side="left", padx=14)
+        # Adobe ICC
+        r_icc = labeled_row("Adobe ICC:")
+        self.adobe_icc_var = tk.StringVar()
+        self._icc_entry = tk.Entry(r_icc, textvariable=self.adobe_icc_var, width=55, state="disabled")
+        self._icc_entry.pack(side="left", padx=6)
+        self._icc_btn = tk.Button(r_icc, text="Browse", command=self._choose_icc, state="disabled")
+        self._icc_btn.pack(side="left")
+        # Progress
+        pf = tk.Frame(outer, bg="white")
+        pf.pack(fill="x", pady=(10,4))
+        self.progress = ttk.Progressbar(pf, orient="horizontal", length=520, mode="determinate")
+        self.progress.pack(side="left")
+        # Buttons
+        bf = tk.Frame(outer, bg="white")
+        bf.pack(fill="x", pady=6)
+        tk.Button(bf, text="Start", width=10, command=self.start, font=("Helvetica", 11, "bold")).pack(side="left", padx=5)
+        tk.Button(bf, text="Stop", width=10, command=self.stop, font=("Helvetica", 11)).pack(side="left")
+        # Log
+        log_lbl = tk.Text(outer, height=1, width=8, bg="white", fg="black", relief="flat", font=("Helvetica", 11, "bold"))
+        log_lbl.insert("1.0", "Log:")
+        log_lbl.config(state="disabled")
+        log_lbl.pack(anchor="w")
+        self.log = tk.Text(outer, height=14, width=95, state="disabled", font=("Monaco", 9))
+        self.log.pack(fill="both", expand=True, pady=(4,0))
+
+        # Initialize dependent state
+        self._on_profile_change()
+
+    def _choose_input(self):
+        d = filedialog.askdirectory()
+        if d:
+            self.input_var.set(d)
+
+    def _choose_output(self):
+        d = filedialog.askdirectory()
+        if d:
+            self.output_var.set(d)
+
+    def _choose_icc(self):
+        f = filedialog.askopenfilename(title="Select AdobeRGB1998 ICC", filetypes=[("ICC Profiles", "*.icc *.icm"), ("All files", "*.*")])
+        if f:
+            self.adobe_icc_var.set(f)
+
+    def log_message(self, msg: str):
+        self.msg_queue.put(msg)
+
+    def _poll_queue(self):
+        try:
+            while True:
+                msg = self.msg_queue.get_nowait()
+                self.log.configure(state="normal")
+                self.log.insert("end", msg + "\n")
+                self.log.see("end")
+                self.log.configure(state="disabled")
+        except queue.Empty:
+            pass
+        self.after(150, self._poll_queue)
+    
+    def _apply_preset(self):
+        sel = self._preset_cb.get().strip()
+        if sel.isdigit():
+            self.long_side_var.set(int(sel))
+
+    def _on_profile_change(self):
+        prof = self.profile_var.get()
+        enable = (prof == "adobe-rgb")
+        state = "normal" if enable else "disabled"
+        if not enable:
+            # Keep value but disable editing; user may switch back.
+            pass
+        self._icc_entry.configure(state=state)
+        self._icc_btn.configure(state=state)
+
+    def _debug_widgets(self):
+        """Debug helper to print widget tree"""
+        def print_tree(widget, indent=0):
+            print("  " * indent + f"{widget.__class__.__name__}: {widget.winfo_geometry()}")
+            for child in widget.winfo_children():
+                print_tree(child, indent + 1)
+        print("\n=== WIDGET TREE ===")
+        print_tree(self)
+
+    def start(self):
+        if self.task_thread and self.task_thread.is_alive():
+            messagebox.showwarning("Busy", "Processing already running")
+            return
+        input_dir = self.input_var.get().strip()
+        output_dir = self.output_var.get().strip()
+        if not input_dir or not os.path.isdir(input_dir):
+            messagebox.showerror("Error", "Invalid input directory")
+            return
+        if not output_dir:
+            messagebox.showerror("Error", "Invalid output directory")
+            return
+        long_side = self.long_side_var.get()
+        quality = self.quality_var.get()
+        profile = self.profile_var.get()
+        options = ResizeOptions(long_side=long_side, quality=quality, color_profile=profile, keep_metadata=self.keep_meta_var.get(), adobe_icc_path=(self.adobe_icc_var.get().strip() or None))
+        self.stop_flag.clear()
+        self.task_thread = threading.Thread(target=self._process, args=(input_dir, output_dir, options), daemon=True)
+        self.task_thread.start()
+
+    def stop(self):
+        self.stop_flag.set()
+        self.log_message("Stop requested...")
+
+    def _process(self, input_dir, output_dir, options: ResizeOptions):
+        files = list(pair_paths(input_dir, output_dir))
+        total = len(files)
+        self.log_message(f"Found {total} images")
+        self.progress.configure(value=0, maximum=total if total else 1)
+        processed = 0
+        for src, dst in files:
+            if self.stop_flag.is_set():
+                self.log_message("Processing stopped")
+                break
+            if self.skip_existing_var.get() and os.path.exists(dst):
+                self.log_message(f"Skip existing: {dst}")
+                processed += 1
+                self.progress.configure(value=processed)
+                continue
+            try:
+                resize_image(src, dst, options)
+                self.log_message(f"OK: {os.path.relpath(src, input_dir)} -> {os.path.relpath(dst, output_dir)}")
+            except Exception as e:
+                self.log_message(f"ERROR: {src}: {e}")
+                traceback.print_exc()
+            processed += 1
+            self.progress.configure(value=processed)
+        else:
+            self.log_message("Done.")
+
+
+def main():
+    app = App()
+    app.mainloop()
+
+
+if __name__ == '__main__':
+    main()

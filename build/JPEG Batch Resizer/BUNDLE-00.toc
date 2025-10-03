@@ -1,0 +1,4 @@
+([('JPEG Batch Resizer',
+   '/Users/giorgio/Documents/GitHub/Resize Image Pythong with GUI/dist/JPEG '
+   'Batch Resizer',
+   'EXECUTABLE')],)
